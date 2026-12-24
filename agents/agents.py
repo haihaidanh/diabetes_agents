@@ -1,6 +1,7 @@
 """Năm agent: Supervisor, Intake, Risk, Knowledge, Advisor (Critic nằm ở critic.py)."""
 import os
 import re
+from time import perf_counter
 
 from pydantic import BaseModel
 
@@ -10,8 +11,11 @@ from dl import predictor
 from kb import kg_tools as K
 
 from . import llm
+from .rl_router import RetrievalRLAgent, retrieval_reward
 from .settings import SETTINGS
 from .state import MAX_KNOWLEDGE, traced
+
+RL_ROUTER = RetrievalRLAgent(config.EVAL_DIR / "rl_retrieval_q.json")
 
 
 # ======================================================================= Supervisor
@@ -261,6 +265,9 @@ def graph_rows(res) -> list:
 KSYS = ("Bạn là Knowledge Agent: tra cứu bằng chứng trong Knowledge Graph về bệnh tiểu đường. Dùng link_entities để tìm thực thể, "
         "neighbors/drug_info để lấy quan hệ, explain_feature để nối đặc trưng với ngưỡng, search_chunks khi đồ thị chưa đủ. "
         "Tên thực thể phải đúng như link_entities trả về. Không trả lời người dùng, chỉ gọi công cụ.")
+KSYS_GRAPH = ("Bạn là Knowledge Agent: tra cứu các thực thể và quan hệ trong Knowledge Graph. Dùng link_entities để tìm thực thể, "
+              "neighbors/drug_info để lấy quan hệ, explain_feature để nối đặc trưng với ngưỡng. "
+              "Tên thực thể phải đúng như link_entities trả về. Không trả lời người dùng, chỉ gọi công cụ.")
 KSYS_RAG = "Bạn là Knowledge Agent: dùng search_chunks (có thể gọi nhiều lần với từ khóa khác nhau) để tìm đoạn văn liên quan. Không trả lời người dùng."
 
 
@@ -270,6 +277,7 @@ def knowledge_node(state):
     rnd = (state.get("counters") or {}).get("knowledge_rounds", 0) + 1
     p, ev = state.get("patient") or {}, list(state.get("evidence") or [])
     graph_edges = list((state.get("knowledge_graph") or {}).get("edges") or [])
+    initial_edge_count = len(graph_edges)
     labs = state.get("lab_checks")
     is_ask = state.get("intent") == "ask"
     if labs is None:                                     # đối chiếu xét nghiệm với ngưỡng trong KG bằng code, tất định
@@ -287,14 +295,28 @@ def knowledge_node(state):
     if r and not is_ask:
         topic += "\nYếu tố ảnh hưởng nguy cơ: " + ", ".join(f["feature"] for f in r["factors"][:3])
     hint = "" if rnd == 1 else f"\nVòng {rnd}: bằng chứng chưa đủ ({len(ev)}). Dùng từ khóa khác, thêm search_chunks hoặc neighbors của thực thể liên quan."
-    tools = [K.link_entities, K.neighbors, K.drug_info, K.explain_feature, K.search_chunks] if kg_mode else [K.search_chunks]
-    log = llm.run_tools(KSYS if kg_mode else KSYS_RAG, topic + hint, tools,
+    rl_state = None
+    if kg_mode:
+        rl_state = RetrievalRLAgent.state_key(state.get("intent", ""), len(ev), bool(graph_edges))
+        retrieval_strategy = RL_ROUTER.choose(rl_state)
+        graph_tools = [K.link_entities, K.neighbors, K.drug_info, K.explain_feature]
+        if retrieval_strategy == "graph":
+            tools, system = graph_tools, KSYS_GRAPH
+        elif retrieval_strategy == "rag":
+            tools, system = [K.search_chunks], KSYS_RAG
+        else:
+            tools, system = graph_tools + [K.search_chunks], KSYS
+    else:
+        retrieval_strategy = "rag"
+        tools, system = [K.search_chunks], KSYS_RAG
+    retrieval_started = perf_counter()
+    log = llm.run_tools(system, topic + hint, tools,
                         max_steps=config.LLM_TOOL_STEPS)
     rows = [row for c in log if "error" not in c["result"] for row in harvest(c["result"])]
     for c in log:
         if "error" not in c["result"]:
             graph_edges.extend(graph_rows(c["result"]))
-    if kg_mode:
+    if kg_mode and retrieval_strategy in ("graph", "hybrid"):
         # The graph shown in the UI must not depend on the LLM choosing neighbors().
         # Resolve the top linked entities deterministically from the configured KG.
         linked = K.link_entities(state["question"], top_k=3)
@@ -314,7 +336,7 @@ def knowledge_node(state):
                         graph_edges.extend(graph_rows(feat_info))
                         rows.extend(harvest(feat_info))
     if rnd == 1 and not rows:                            # dự phòng khi model không gọi công cụ
-        if kg_mode:
+        if kg_mode and retrieval_strategy in ("graph", "hybrid"):
             for e in K.link_entities(state["question"], 2):
                 fallback = K.neighbors(e["name"], direction="both")
                 rows += harvest(fallback)
@@ -338,13 +360,22 @@ def knowledge_node(state):
             unique_edges.append(edge)
     graph_nodes = sorted({x for edge in unique_edges for x in (edge["subject"], edge["object"])})
     done = len(ev) >= 4 or rnd >= MAX_KNOWLEDGE
+    rl_note = "RAG-only"
+    if kg_mode and rl_state is not None:
+        evidence_count = len({quote for _, quote, url in rows if quote and url})
+        edge_count = max(0, len(graph_edges) - initial_edge_count)
+        reward = retrieval_reward(retrieval_strategy, evidence_count, edge_count, len(log),
+                                  perf_counter() - retrieval_started)
+        next_state = RetrievalRLAgent.state_key(state.get("intent", ""), len(ev), bool(unique_edges))
+        RL_ROUTER.update(rl_state, retrieval_strategy, reward, next_state, terminal=done)
+        rl_note = f"RL={retrieval_strategy}, reward={reward:.2f}"
     return {"evidence": ev, "lab_checks": labs,
             "knowledge_graph": {
                                 "backend": ("neo4j" if os.getenv("KG_BACKEND", "networkx") == "neo4j"
                                             else "networkx") if kg_mode else None,
                                 "nodes": graph_nodes, "edges": unique_edges},
             "knowledge_done": done, "counters": {"knowledge_rounds": rnd},
-            "_decision": f"vòng {rnd}: {len(ev)} bằng chứng → {'Advisor' if done else 'tự mở rộng truy vấn'}"}
+            "_decision": f"{rl_note}; vòng {rnd}: {len(ev)} bằng chứng → {'Advisor' if done else 'tự mở rộng truy vấn'}"}
 
 
 # ======================================================================= Advisor

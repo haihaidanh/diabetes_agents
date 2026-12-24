@@ -51,3 +51,7 @@ python -m pytest                     # test không cần Ollama
 `config.py` đường dẫn · `common/` tiện ích · `ml/` huấn luyện + predictor · `kb/` parse, trích triples, ngưỡng, dựng KG, công cụ truy vấn ·
 `agents/` state, llm, 5 agent, critic, graph, settings · `ui/` · `evaluation/` · `tests/`.
 `agents/settings.py` bật/tắt Critic, chế độ Knowledge (`kg`/`rag`), hiện nguồn.
+
+Khi `FAST_MODE=0`, Knowledge Agent có bộ định tuyến RL tabular Q-learning chọn chiến lược `graph`, `rag` hoặc `hybrid`.
+Reward là tín hiệu proxy từ số bằng chứng có nguồn, số cạnh graph, thời gian và số lần gọi công cụ; Q-table lưu tại
+`artifacts/eval/rl_retrieval_q.json`. RL chỉ điều phối cách truy xuất, không quyết định chẩn đoán hay điều trị.
